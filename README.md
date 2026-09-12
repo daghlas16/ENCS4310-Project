@@ -11,7 +11,7 @@ python -m pip install -r requirements.txt
 python encoder.py
 ```
 
-On Windows, if `python` reports a missing module, use `py` instead — some systems have more than one Python installed and `py` selects the right one.
+On Windows, if `python` reports a missing module, use `py` instead - some systems have more than one Python installed and `py` selects the right one.
 
 Enter your text when prompted. The program saves `encoded.wav` in the current folder. Running it again replaces that file.
 
