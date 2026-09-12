@@ -6,14 +6,14 @@ import numpy as np
 from scipy import signal
 
 
-# The shared frequency table lives in encoder/, while this decoder lives in decode/.
-# Add encoder/ to Python's import path so we can reuse frequency_table.py.
+# The shared frequency table lives in encoder/, while this decoder lives in decoder/.
+# Add the project folder to Python's import path so direct script runs can find encoder/.
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 ENCODER_DIR = PROJECT_DIR / "encoder"
-if str(ENCODER_DIR) not in sys.path:
-    sys.path.insert(0, str(ENCODER_DIR))
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
 
-from frequency_table import SAMPLE_RATE, SAMPLES_PER_CHARACTER, get_frequencies
+from encoder.frequency_table import SAMPLE_RATE, SAMPLES_PER_CHARACTER, get_frequencies  # noqa: E402
 
 
 WAV_TARGET = PROJECT_DIR / "encoded.wav"
