@@ -1,4 +1,4 @@
-import sys
+import importlib.util
 from pathlib import Path
 import wave
 import string
@@ -7,23 +7,41 @@ from scipy import signal
 
 
 # The shared frequency table lives in encoder/, while this decoder lives in decoder/.
-# Add the project folder to Python's import path so direct script runs can find encoder/.
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 ENCODER_DIR = PROJECT_DIR / "encoder"
-if str(PROJECT_DIR) not in sys.path:
-    sys.path.insert(0, str(PROJECT_DIR))
+FREQUENCY_TABLE_PATH = ENCODER_DIR / "frequency_table.py"
 
-from encoder.frequency_table import SAMPLE_RATE, SAMPLES_PER_CHARACTER, get_frequencies  # noqa: E402
+# Load frequency_table.py by path, so the code still works if another student
+# has the project in a different folder on their computer.
+frequency_table_spec = importlib.util.spec_from_file_location(
+    "frequency_table",
+    FREQUENCY_TABLE_PATH,
+)
+if frequency_table_spec is None or frequency_table_spec.loader is None:
+    raise ImportError(f"Could not load {FREQUENCY_TABLE_PATH}")
+
+frequency_table = importlib.util.module_from_spec(frequency_table_spec)
+frequency_table_spec.loader.exec_module(frequency_table)
+
+SAMPLE_RATE = frequency_table.SAMPLE_RATE
+SAMPLES_PER_CHARACTER = frequency_table.SAMPLES_PER_CHARACTER
+get_frequencies = frequency_table.get_frequencies
 
 
 WAV_TARGET = PROJECT_DIR / "encoded.wav"
 
 
-def read_wav_file(filename="encoded.wav"):
-    """Read a project WAV file and return normalized samples between -1 and 1."""
+def resolve_wav_path(filename="encoded.wav"):
+    """Return an absolute WAV path, using the project folder for relative names."""
     wav_path = Path(filename)
     if not wav_path.is_absolute():
         wav_path = PROJECT_DIR / wav_path
+    return wav_path
+
+
+def read_wav_file(filename="encoded.wav"):
+    """Read a project WAV file and return normalized samples between -1 and 1."""
+    wav_path = resolve_wav_path(filename)
 
     # Read the WAV metadata first so we can reject files with the wrong format.
     with wave.open(str(wav_path), "rb") as wav_file:
@@ -58,8 +76,60 @@ for char in string.ascii_uppercase + " ":
     # Map frequency combinations back to the base character
     DECODER_MAP[(f_low, f_mid, f_high)] = char
 
+
+def choose_strongest_frequency(energies, frequency_group):
+    """Pick the frequency with the largest measured output in one group."""
+    return frequency_group[np.argmax([energies[f] for f in frequency_group])]
+
+
+def frequencies_to_character(case_freq, low_freq, mid_freq, high_freq):
+    """Convert the detected frequencies for one segment into one character."""
+    base_char = DECODER_MAP.get((low_freq, mid_freq, high_freq))
+
+    if base_char is None:
+        return "?"
+    if base_char == " ":
+        return " "
+    if case_freq == 200:
+        return base_char.upper()
+    return base_char.lower()
+
+
+def calculate_accuracy(decoded_text, expected_text):
+    """Return character accuracy compared with a known original string."""
+    if expected_text == "":
+        raise ValueError("Expected text cannot be empty when calculating accuracy.")
+
+    correct = 0
+    for index, expected_char in enumerate(expected_text):
+        if index < len(decoded_text) and decoded_text[index] == expected_char:
+            correct += 1
+
+    return correct / len(expected_text)
+
+
+def ask_for_wav_path():
+    """Ask for the WAV file path, defaulting to encoded.wav in the project folder."""
+    try:
+        user_input = input("Enter WAV file path [encoded.wav]: ").strip()
+    except EOFError:
+        user_input = ""
+
+    if user_input == "":
+        return WAV_TARGET
+    return resolve_wav_path(user_input)
+
+
+def ask_for_expected_text():
+    """Ask for optional original text so accuracy can be reported during testing."""
+    try:
+        return input("Enter original text for accuracy test, or press Enter to skip: ")
+    except EOFError:
+        return ""
+
+
 # =====================================================================
-# REUSEABLE FILTER DECODER LOGIC
+# REUSABLE FILTER DECODER LOGIC
 # =====================================================================
 def design_resonator_bank(r=0.98):
     """Generates a bank of 11 normalized second-order IIR bandpass filters."""
@@ -109,42 +179,55 @@ def decode_with_filters(audio_samples, filter_bank):
             energies[f] = np.sum(filtered_frame ** 2)
             
         # Select peak-energy frequency in each independent category pool
-        detected_case = CASE_FREQS[np.argmax([energies[f] for f in CASE_FREQS])]
-        detected_low = LOW_FREQS[np.argmax([energies[f] for f in LOW_FREQS])]
-        detected_mid = MID_FREQS[np.argmax([energies[f] for f in MID_FREQS])]
-        detected_high = HIGH_FREQS[np.argmax([energies[f] for f in HIGH_FREQS])]
-        
-        freq_tuple = (detected_low, detected_mid, detected_high)
-        
-        if freq_tuple in DECODER_MAP:
-            base_char = DECODER_MAP[freq_tuple]
-            
-            # Spaces use the same three main frequencies regardless of case.
-            # For letters, 200 Hz means uppercase and 100 Hz means lowercase.
-            if base_char == ' ':
-                decoded_string.append(' ')
-            elif detected_case == 200:
-                decoded_string.append(base_char.upper())
-            else:
-                decoded_string.append(base_char.lower())
-        else:
-            decoded_string.append('?') 
+        detected_case = choose_strongest_frequency(energies, CASE_FREQS)
+        detected_low = choose_strongest_frequency(energies, LOW_FREQS)
+        detected_mid = choose_strongest_frequency(energies, MID_FREQS)
+        detected_high = choose_strongest_frequency(energies, HIGH_FREQS)
+
+        # Spaces ignore case; letters use 200 Hz for uppercase and 100 Hz for lowercase.
+        decoded_string.append(
+            frequencies_to_character(
+                detected_case,
+                detected_low,
+                detected_mid,
+                detected_high,
+            )
+        )
             
     return "".join(decoded_string)
+
+
+def main():
+    """Run the filter-bank decoder from the command line."""
+    wav_path = ask_for_wav_path()
+    print(f"Targeting audio file at: {wav_path.resolve()}")
+
+    if not wav_path.exists():
+        print(f"\nError: Could not locate '{wav_path.name}' inside: {wav_path.parent.resolve()}")
+        print("Please verify your encoder script successfully ran and generated the file.")
+        return 1
+
+    try:
+        audio_data = read_wav_file(wav_path)
+        bank = design_resonator_bank(r=0.98)
+        recovered_text = decode_with_filters(audio_data, bank)
+
+        print("\n--- Part Two: Filter Bank Decoder Result ---")
+        print(f"Decoded String: '{recovered_text}'")
+
+        expected_text = ask_for_expected_text()
+        if expected_text != "":
+            accuracy = calculate_accuracy(recovered_text, expected_text)
+            print(f"Filter Bank Accuracy: {accuracy:.2%}")
+    except (OSError, ValueError, wave.Error) as error:
+        print(f"Error: {error}")
+        return 1
+
+    return 0
+
 
 # =====================================================================
 # EXECUTION ENTRY POINT
 # =====================================================================
 if __name__ == "__main__":
-    print(f"Targeting audio file at: {WAV_TARGET.resolve()}")
-    
-    if WAV_TARGET.exists():
-        audio_data = read_wav_file(WAV_TARGET)
-        bank = design_resonator_bank(r=0.98)
-        recovered_text = decode_with_filters(audio_data, bank)
-        
-        print("\n--- Part Two: Filter Bank Decoder Result ---")
-        print(f"Decoded String: '{recovered_text}'")
-    else:
-        print(f"\nError: Could not locate 'encoded.wav' inside: {PROJECT_DIR.resolve()}")
-        print("Please verify your encoder script successfully ran and generated the file.")
+    raise SystemExit(main())
