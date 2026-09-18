@@ -128,7 +128,7 @@ def calculate_accuracy(decoded_text, expected_text):
 def ask_for_wav_path():
     """Ask for the WAV file path, defaulting to encoded.wav in the project folder."""
     try:
-        user_input = input("Enter WAV file path [encoded.wav]: ").strip()
+        user_input = input("Enter WAV file path: ").strip()
     except EOFError:
         user_input = ""
 
