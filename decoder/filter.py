@@ -1,7 +1,8 @@
 import importlib.util
+import math
 from pathlib import Path
-import wave
 import string
+import wave
 import numpy as np
 from scipy import signal
 
@@ -40,26 +41,42 @@ def resolve_wav_path(filename="encoded.wav"):
 
 
 def read_wav_file(filename="encoded.wav"):
-    """Read a project WAV file and return normalized samples between -1 and 1."""
+    """Read a WAV file, automatically handling rate conversion (resampling) and channel mixdown."""
     wav_path = resolve_wav_path(filename)
 
-    # Read the WAV metadata first so we can reject files with the wrong format.
     with wave.open(str(wav_path), "rb") as wav_file:
-        sample_rate = wav_file.getframerate()
+        file_sample_rate = wav_file.getframerate()
         channels = wav_file.getnchannels()
         sample_width = wav_file.getsampwidth()
         frames = wav_file.readframes(wav_file.getnframes())
 
-    # The encoder creates mono, signed 16-bit PCM audio at 8000 Hz.
-    if sample_rate != SAMPLE_RATE:
-        raise ValueError(f"Expected {SAMPLE_RATE} Hz, got {sample_rate} Hz.")
-    if channels != 1:
-        raise ValueError(f"Expected mono WAV, got {channels} channels.")
-    if sample_width != 2:
-        raise ValueError(f"Expected 16-bit WAV, got {sample_width * 8}-bit WAV.")
+    # Parse raw bytes based on bit depth
+    if sample_width == 1:
+        samples = (np.frombuffer(frames, dtype=np.uint8).astype(float) - 128) / 128.0
+    elif sample_width == 2:
+        samples = np.frombuffer(frames, dtype="<i2").astype(float) / 32768.0
+    elif sample_width == 4:
+        samples = np.frombuffer(frames, dtype="<i4").astype(float) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported sample width: {sample_width * 8}-bit PCM.")
 
-    # "<i2" means little-endian signed 16-bit integers, the standard PCM format here.
-    return np.frombuffer(frames, dtype="<i2").astype(float) / 32767
+    # Multi-channel to mono conversion
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1)
+
+    # Perform polyphase Interpolation & Decimation if sampling rate differs from target
+    if file_sample_rate != SAMPLE_RATE:
+        gcd = math.gcd(file_sample_rate, SAMPLE_RATE)
+        up_factor = SAMPLE_RATE // gcd       # Interpolation factor
+        down_factor = file_sample_rate // gcd  # Decimation factor
+
+        print(
+            f"Resampling audio from {file_sample_rate} Hz to {SAMPLE_RATE} Hz "
+            f"(Interpolation: x{up_factor}, Decimation: /{down_factor})..."
+        )
+        samples = signal.resample_poly(samples, up_factor, down_factor)
+
+    return samples
 
 
 # Each character contains one tone from each of these four frequency groups.
@@ -151,33 +168,34 @@ def design_resonator_bank(r=0.98):
         omega = 2 * np.pi * f / SAMPLE_RATE
         zeros = [1, 0, -1]
         poles = [r * np.exp(1j * omega), r * np.exp(-1j * omega)]
-        
+
         b, a = signal.zpk2tf(zeros, poles, 1.0)
-        
+
         # Normalize peak magnitude to 0 dB at its target frequency
         _, h = signal.freqz(b, a, worN=[f], fs=SAMPLE_RATE)
         b = b / np.abs(h)
-        
+
         filter_bank[f] = (b, a)
     return filter_bank
+
 
 def decode_with_filters(audio_samples, filter_bank):
     """Slices the audio array into 40ms sections and detects frequencies."""
     decoded_string = []
     # Ignore any incomplete trailing samples because they cannot form a full character.
     num_characters = len(audio_samples) // SAMPLES_PER_CHARACTER
-    
+
     for idx in range(num_characters):
         # Each encoded character occupies exactly 320 samples.
         start_sample = idx * SAMPLES_PER_CHARACTER
         frame = audio_samples[start_sample : start_sample + SAMPLES_PER_CHARACTER]
-        
+
         # Filter the frame with every filter and measure output energy.
         energies = {}
         for f, (b, a) in filter_bank.items():
             filtered_frame = signal.lfilter(b, a, frame)
-            energies[f] = np.sum(filtered_frame ** 2)
-            
+            energies[f] = np.sum(filtered_frame**2)
+
         # Select peak-energy frequency in each independent category pool
         detected_case = choose_strongest_frequency(energies, CASE_FREQS)
         detected_low = choose_strongest_frequency(energies, LOW_FREQS)
@@ -193,7 +211,7 @@ def decode_with_filters(audio_samples, filter_bank):
                 detected_high,
             )
         )
-            
+
     return "".join(decoded_string)
 
 
