@@ -78,11 +78,22 @@ The decoder will need SciPy for `scipy.signal` filters; the encoder does not.
 
 # FFT Decoder
 
-Part Two of the ENCS4310 project. The FFT decoder reads the encoded WAV file, divides it into 40 ms frames, detects the four frequencies in each frame, and converts them back into English letters and spaces.
+Part Two of the ENCS4310 project. The FFT decoder reads an encoded WAV file and divides its samples into consecutive 40 ms frames. At a sampling frequency of 8000 Hz, each frame contains 320 samples and represents one character.
+
+For every frame, the decoder calculates the FFT magnitude and checks the expected frequencies. It selects the strongest frequency from the case, low, middle, and high frequency groups. The three letter frequencies identify the character, while 100 Hz represents lowercase and 200 Hz represents uppercase. A space is identified by the `(1000, 2000, 4000) Hz` combination, and its case frequency is ignored.
 
 ## Run
 
-Open a terminal in the main project folder, then run:
+Open a terminal in the main project folder. The main folder should contain the `encoder` and `decoder` folders:
+
+```text
+project-folder/
+├── encoder/
+├── decoder/
+└── evaluate_FFT.py
+```
+
+Run the FFT decoder using:
 
 ```bash
 python decoder/fft_decoder.py
@@ -94,17 +105,33 @@ On Windows, you can use:
 py .\decoder\fft_decoder.py
 ```
 
-Enter the path of the WAV file when prompted. For example:
+Enter the path of the encoded WAV file when prompted. For example:
 
 ```text
-encoder/encoded.wav
+Enter the WAV filename: encoder/encoded.wav
 ```
 
-The program displays the detected character in every frame and prints the complete decoded string.
+The decoder displays the character detected in every frame and then prints the complete decoded string.
+
+Example:
+
+```text
+Frame 1: 'H'
+Frame 2: 'e'
+Frame 3: 'l'
+Frame 4: 'l'
+Frame 5: 'o'
+
+Decoded string: 'Hello'
+```
+
+The confidence value compares the selected frequency with the second strongest candidate in the same frequency group. The tone/noise value compares the weakest detected tone with the background level of the FFT spectrum.
 
 ## Evaluate Accuracy
 
-To encode a new string, decode it, and calculate the accuracy automatically, run:
+The `evaluate_FFT.py` file tests the complete encoder-decoder process. It asks the user to enter a string, encodes that exact string into a WAV file, decodes the generated signal using the FFT decoder, and compares the decoded text with the original input.
+
+Run it from the main project folder:
 
 ```bash
 python evaluate_FFT.py
@@ -116,10 +143,42 @@ On Windows:
 py .\evaluate_FFT.py
 ```
 
-Enter a string containing uppercase letters, lowercase letters, and spaces. The program creates `evaluation.wav`, decodes it, and displays the number and percentage of correctly decoded characters.
+For example, enter:
+
+```text
+Enter the string to test: Hello World
+```
+
+The program displays:
+
+```text
+--- FFT decoder ---
+Original string: 'Hello World'
+Decoded string:  'Hello World'
+Correct characters: 11/11
+Accuracy: 100.00%
+WAV file: evaluation.wav
+```
+
+Accuracy is calculated using:
+
+```text
+Accuracy = correctly decoded characters / original string length × 100
+```
+
+Uppercase letters, lowercase letters, and spaces are compared exactly. For example, decoding uppercase `A` as lowercase `a` is counted as an incorrect character.
+
+The entered string may contain only:
+
+* Uppercase English letters `A-Z`
+* Lowercase English letters `a-z`
+* Spaces
+
+The generated `evaluation.wav` file is replaced every time the evaluation program is run.
 
 ## Files
 
-* `decoder/fft_decoder.py`: performs the FFT analysis and decodes the WAV file.
-* `evaluate_FFT.py`: generates a test signal and calculates the decoder accuracy.
-
+* `decoder/fft_decoder.py`: reads the WAV file, performs the FFT analysis, and decodes every character.
+* `evaluate_FFT.py`: generates a test signal, decodes it, and calculates the character accuracy.
+* `evaluation.wav`: the WAV file created by the evaluation program.
+* `encoder/frequency_table.py`: contains the frequency combinations and shared signal settings.
