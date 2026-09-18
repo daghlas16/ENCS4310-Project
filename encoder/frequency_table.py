@@ -3,7 +3,7 @@ from string import ascii_letters
 
 SAMPLE_RATE = 8000                  # Samples per second (Hz).
 CHARACTER_DURATION = 0.040          # Seconds per character (40 ms).
-SAMPLES_PER_CHARACTER = 320        # 8000 * 0.040.
+SAMPLES_PER_CHARACTER =  320
 TONE_AMPLITUDE = 0.2               # Four tones have a maximum sum of 0.8.
 
 LOWERCASE_FREQUENCY = 100
