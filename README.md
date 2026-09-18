@@ -75,3 +75,51 @@ For FFT decoding, include the 4000 Hz bin. If scaling to one-sided amplitudes, d
 **Why the FFT is convenient here:** 40 ms gives a bin spacing of 8000 / 320 = 25 Hz, and every frequency in the table is an exact multiple of 25. Each tone completes a whole number of cycles per block, so there is no spectral leakage and no window function is needed. Read four single bins instead of searching for peaks.
 
 The decoder will need SciPy for `scipy.signal` filters; the encoder does not.
+
+# FFT Decoder
+
+Part Two of the ENCS4310 project. The FFT decoder reads the encoded WAV file, divides it into 40 ms frames, detects the four frequencies in each frame, and converts them back into English letters and spaces.
+
+## Run
+
+Open a terminal in the main project folder, then run:
+
+```bash
+python decoder/fft_decoder.py
+```
+
+On Windows, you can use:
+
+```powershell
+py .\decoder\fft_decoder.py
+```
+
+Enter the path of the WAV file when prompted. For example:
+
+```text
+encoder/encoded.wav
+```
+
+The program displays the detected character in every frame and prints the complete decoded string.
+
+## Evaluate Accuracy
+
+To encode a new string, decode it, and calculate the accuracy automatically, run:
+
+```bash
+python evaluate_FFT.py
+```
+
+On Windows:
+
+```powershell
+py .\evaluate_FFT.py
+```
+
+Enter a string containing uppercase letters, lowercase letters, and spaces. The program creates `evaluation.wav`, decodes it, and displays the number and percentage of correctly decoded characters.
+
+## Files
+
+* `decoder/fft_decoder.py`: performs the FFT analysis and decodes the WAV file.
+* `evaluate_FFT.py`: generates a test signal and calculates the decoder accuracy.
+
