@@ -108,11 +108,18 @@ for f_low in OLD_LOW_FREQS:
             OLD_DECODER_MAP[(f_low, f_mid, f_high)] = symbols[position]
             position += 1
 
-# name: (low group, middle group, high group, map, has a case tone?)
+# name: (low group, middle group, high group, map)
+# Both tables share the same case tones (CASE_FREQS).
 TABLES = {
-    "Table 1.1 (4 tones)": (LOW_FREQS, MID_FREQS, HIGH_FREQS, DECODER_MAP, True),
-    "test1 table (3 tones)": (OLD_LOW_FREQS, OLD_MID_FREQS, OLD_HIGH_FREQS, OLD_DECODER_MAP, False),
+    "Table 1.1": (LOW_FREQS, MID_FREQS, HIGH_FREQS, DECODER_MAP),
+    "test file table": (OLD_LOW_FREQS, OLD_MID_FREQS, OLD_HIGH_FREQS, OLD_DECODER_MAP),
 }
+
+# A real case tone is as strong as the letter tones (measured: at least 94%
+# of the middle letter tone's power). In the test files, clipping puts a
+# little energy at 200 Hz (at most 9%). So a case tone must reach 30% of the
+# middle letter tone to count.
+CASE_THRESHOLD = 0.3
 
 # One filter for every frequency that appears in either table.
 ALL_FREQS = sorted(set(
@@ -126,14 +133,27 @@ def choose_strongest_frequency(energies, frequency_group):
     return frequency_group[np.argmax([energies[f] for f in frequency_group])]
 
 
-def frequencies_to_character(case_freq, low_freq, mid_freq, high_freq):
-    """Convert the detected frequencies for one segment into one character."""
-    base_char = DECODER_MAP.get((low_freq, mid_freq, high_freq))
+def find_case_tone(energies, letter_tones):
+    """Return 100 or 200 if a case tone is present, or None if there is none."""
+    case_freq = choose_strongest_frequency(energies, CASE_FREQS)
 
+    # Compare with the middle letter tone, not the weakest one: after
+    # resampling, 4000 Hz is only half as strong, which would make a tiny
+    # bit of 200 Hz look like a real case tone.
+    letter_powers = sorted(energies[f] for f in letter_tones)
+    middle_letter_tone = letter_powers[1]
+
+    if energies[case_freq] < CASE_THRESHOLD * middle_letter_tone:
+        return None
+    return case_freq
+
+
+def apply_case(base_char, case_freq):
+    """200 Hz means a capital letter; 100 Hz or no case tone means small."""
     if base_char is None:
         return "?"
     if base_char == " ":
-        return " "
+        return " "          # the case of a space does not matter
     if case_freq == 200:
         return base_char.upper()
     return base_char.lower()
@@ -175,23 +195,53 @@ def ask_for_expected_text():
 # =====================================================================
 # SILENCE HANDLING
 # =====================================================================
-def find_sound_runs(samples, threshold=0.01, min_gap=40):
-    """Return (start, end) of every stretch of sound; silence is skipped."""
-    loud_positions = np.flatnonzero(np.abs(samples) > threshold)
-    if len(loud_positions) == 0:
+def find_sound_runs(samples, min_gap_windows=3):
+    """Return (start, end) of every stretch of sound, with a threshold that
+    adapts to the noise level instead of a fixed value."""
+    window = 40   # 5 ms at 8000 Hz
+
+    # 1. Loudness of every 5 ms window (RMS = root-mean-square).
+    count = len(samples) // window
+    if count == 0:
+        return []
+    rms = np.zeros(count)
+    for i in range(count):
+        piece = samples[i * window:(i + 1) * window]
+        rms[i] = np.sqrt(np.mean(piece ** 2))
+
+    # 2. Typical quiet level and typical loud level of this file.
+    quiet = np.percentile(rms, 10)
+    loud = np.percentile(rms, 99)
+    if loud == 0:
         return []
 
-    # A quiet stretch longer than min_gap samples (5 ms) is real silence;
-    # shorter dips are just the tones crossing zero.
+    # No real gaps (e.g. our own encoder's files): the whole signal is sound.
+    if quiet > 0.25 * loud:
+        return [(0, len(samples))]
+
+    # 3. Threshold halfway between them on a log scale, but never below
+    #    10% of the loud level (clean files have quiet = 0).
+    threshold = max(np.sqrt(quiet * loud), 0.1 * loud)
+    is_loud = rms > threshold
+
+    # 4. Group loud windows into runs. A quiet stretch shorter than
+    #    min_gap_windows (15 ms) is just the tones beating, not silence.
     runs = []
-    run_start = loud_positions[0]
-    previous = loud_positions[0]
-    for position in loud_positions[1:]:
-        if position - previous > min_gap:
-            runs.append((run_start, previous + 1))
-            run_start = position
-        previous = position
-    runs.append((run_start, previous + 1))
+    start = None
+    quiet_count = 0
+    for i in range(count):
+        if is_loud[i]:
+            if start is None:
+                start = i
+            quiet_count = 0
+            end = i + 1
+        elif start is not None:
+            quiet_count += 1
+            if quiet_count >= min_gap_windows:
+                runs.append((start * window, end * window))
+                start = None
+    if start is not None:
+        runs.append((start * window, end * window))
     return runs
 
 
@@ -201,6 +251,8 @@ def split_into_frames(audio_samples):
     for start, end in find_sound_runs(audio_samples):
         # How many whole characters fit in this stretch of sound?
         count = round((end - start) / SAMPLES_PER_CHARACTER)
+        # Never ask for more characters than the file has samples for.
+        count = min(count, len(audio_samples) // SAMPLES_PER_CHARACTER)
         if count == 0:
             continue   # a click shorter than half a character
 
@@ -252,26 +304,23 @@ def design_resonator_bank(r=0.98):
 
 def decode_frames(frame_energies, table):
     """Decode every frame with one table; also return how well the table fits."""
-    low_freqs, mid_freqs, high_freqs, decoder_map, has_case = table
+    low_freqs, mid_freqs, high_freqs, decoder_map = table
     decoded_string = []
     total_fit = 0.0
 
     for energies, frame_energy in frame_energies:
+        # The strongest frequency in each letter group wins.
         detected_low = choose_strongest_frequency(energies, low_freqs)
         detected_mid = choose_strongest_frequency(energies, mid_freqs)
         detected_high = choose_strongest_frequency(energies, high_freqs)
         detected = [detected_low, detected_mid, detected_high]
+        base_char = decoder_map.get((detected_low, detected_mid, detected_high))
 
-        if has_case:
-            detected_case = choose_strongest_frequency(energies, CASE_FREQS)
-            detected.append(detected_case)
-            character = frequencies_to_character(
-                detected_case, detected_low, detected_mid, detected_high
-            )
-        else:
-            # This table has no case tone, so every letter stays uppercase.
-            character = decoder_map.get((detected_low, detected_mid, detected_high), "?")
-        decoded_string.append(character)
+        # Every signal is treated as 4 tones: look for the case tone too.
+        case_freq = find_case_tone(energies, detected)
+        if case_freq is not None:
+            detected.append(case_freq)
+        decoded_string.append(apply_case(base_char, case_freq))
 
         # Fit = share of the frame's energy explained by the chosen tones.
         # Close to 1.0 for the right table, clearly lower for the wrong one.
