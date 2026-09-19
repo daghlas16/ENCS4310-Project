@@ -79,12 +79,11 @@ def read_wav_file(filename="encoded.wav"):
     return samples
 
 
-# Each character contains one tone from each of these four frequency groups.
+# Table 1.1 from the assignment: a case tone plus one tone from each group.
 CASE_FREQS = [100, 200]
 LOW_FREQS = [400, 600, 1000]
 MID_FREQS = [800, 1200, 2000]
 HIGH_FREQS = [1600, 2400, 4000]
-ALL_FREQS = CASE_FREQS + LOW_FREQS + MID_FREQS + HIGH_FREQS
 
 # Build reverse mapping directly out of get_frequencies dynamically.
 DECODER_MAP = {}
@@ -92,6 +91,34 @@ for char in string.ascii_uppercase + " ":
     f_case, f_low, f_mid, f_high = get_frequencies(char)
     # Map frequency combinations back to the base character
     DECODER_MAP[(f_low, f_mid, f_high)] = char
+
+# The table used by the doctor's test1.wav: three tones and no case tone.
+# The frequencies were measured with the FFT; the letter order follows the same
+# rule as Table 1.1 (low changes slowest, high fastest, then space last).
+OLD_LOW_FREQS = [400, 600, 800]
+OLD_MID_FREQS = [1000, 1200, 1500]
+OLD_HIGH_FREQS = [2000, 3000, 4000]
+
+OLD_DECODER_MAP = {}
+symbols = string.ascii_uppercase + " "
+position = 0
+for f_low in OLD_LOW_FREQS:
+    for f_mid in OLD_MID_FREQS:
+        for f_high in OLD_HIGH_FREQS:
+            OLD_DECODER_MAP[(f_low, f_mid, f_high)] = symbols[position]
+            position += 1
+
+# name: (low group, middle group, high group, map, has a case tone?)
+TABLES = {
+    "Table 1.1 (4 tones)": (LOW_FREQS, MID_FREQS, HIGH_FREQS, DECODER_MAP, True),
+    "test1 table (3 tones)": (OLD_LOW_FREQS, OLD_MID_FREQS, OLD_HIGH_FREQS, OLD_DECODER_MAP, False),
+}
+
+# One filter for every frequency that appears in either table.
+ALL_FREQS = sorted(set(
+    CASE_FREQS + LOW_FREQS + MID_FREQS + HIGH_FREQS
+    + OLD_LOW_FREQS + OLD_MID_FREQS + OLD_HIGH_FREQS
+))
 
 
 def choose_strongest_frequency(energies, frequency_group):
@@ -146,10 +173,54 @@ def ask_for_expected_text():
 
 
 # =====================================================================
+# SILENCE HANDLING
+# =====================================================================
+def find_sound_runs(samples, threshold=0.01, min_gap=40):
+    """Return (start, end) of every stretch of sound; silence is skipped."""
+    loud_positions = np.flatnonzero(np.abs(samples) > threshold)
+    if len(loud_positions) == 0:
+        return []
+
+    # A quiet stretch longer than min_gap samples (5 ms) is real silence;
+    # shorter dips are just the tones crossing zero.
+    runs = []
+    run_start = loud_positions[0]
+    previous = loud_positions[0]
+    for position in loud_positions[1:]:
+        if position - previous > min_gap:
+            runs.append((run_start, previous + 1))
+            run_start = position
+        previous = position
+    runs.append((run_start, previous + 1))
+    return runs
+
+
+def split_into_frames(audio_samples):
+    """Cut every stretch of sound into 320-sample frames, skipping silence."""
+    frames = []
+    for start, end in find_sound_runs(audio_samples):
+        # How many whole characters fit in this stretch of sound?
+        count = round((end - start) / SAMPLES_PER_CHARACTER)
+        if count == 0:
+            continue   # a click shorter than half a character
+
+        # Edges can be a few samples off (filter ringing, sine starting at 0),
+        # so centre the frames on the stretch.
+        extra = (end - start) - count * SAMPLES_PER_CHARACTER
+        start = start + extra // 2
+        start = max(0, min(start, len(audio_samples) - count * SAMPLES_PER_CHARACTER))
+
+        for k in range(count):
+            first = start + k * SAMPLES_PER_CHARACTER
+            frames.append(audio_samples[first:first + SAMPLES_PER_CHARACTER])
+    return frames
+
+
+# =====================================================================
 # REUSABLE FILTER DECODER LOGIC
 # =====================================================================
 def design_resonator_bank(r=0.98):
-    """Generates a bank of 11 normalized second-order IIR bandpass filters."""
+    """Generates one normalized second-order IIR bandpass filter per frequency."""
     filter_bank = {}
     for f in ALL_FREQS:
         # 4000 Hz is exactly the Nyquist frequency, so use a high-pass filter
@@ -179,40 +250,60 @@ def design_resonator_bank(r=0.98):
     return filter_bank
 
 
-def decode_with_filters(audio_samples, filter_bank):
-    """Slices the audio array into 40ms sections and detects frequencies."""
+def decode_frames(frame_energies, table):
+    """Decode every frame with one table; also return how well the table fits."""
+    low_freqs, mid_freqs, high_freqs, decoder_map, has_case = table
     decoded_string = []
-    # Ignore any incomplete trailing samples because they cannot form a full character.
-    num_characters = len(audio_samples) // SAMPLES_PER_CHARACTER
+    total_fit = 0.0
 
-    for idx in range(num_characters):
-        # Each encoded character occupies exactly 320 samples.
-        start_sample = idx * SAMPLES_PER_CHARACTER
-        frame = audio_samples[start_sample : start_sample + SAMPLES_PER_CHARACTER]
+    for energies, frame_energy in frame_energies:
+        detected_low = choose_strongest_frequency(energies, low_freqs)
+        detected_mid = choose_strongest_frequency(energies, mid_freqs)
+        detected_high = choose_strongest_frequency(energies, high_freqs)
+        detected = [detected_low, detected_mid, detected_high]
 
-        # Filter the frame with every filter and measure output energy.
+        if has_case:
+            detected_case = choose_strongest_frequency(energies, CASE_FREQS)
+            detected.append(detected_case)
+            character = frequencies_to_character(
+                detected_case, detected_low, detected_mid, detected_high
+            )
+        else:
+            # This table has no case tone, so every letter stays uppercase.
+            character = decoder_map.get((detected_low, detected_mid, detected_high), "?")
+        decoded_string.append(character)
+
+        # Fit = share of the frame's energy explained by the chosen tones.
+        # Close to 1.0 for the right table, clearly lower for the wrong one.
+        total_fit += sum(energies[f] for f in detected) / frame_energy
+
+    return "".join(decoded_string), total_fit / len(frame_energies)
+
+
+def decode_with_filters(audio_samples, filter_bank):
+    """Skip silence, filter every 40 ms frame, and decode with the best table."""
+    frames = split_into_frames(audio_samples)
+    if len(frames) == 0:
+        return "", None
+
+    # Filter each frame with every filter once and remember the output energies.
+    frame_energies = []
+    for frame in frames:
         energies = {}
         for f, (b, a) in filter_bank.items():
             filtered_frame = signal.lfilter(b, a, frame)
             energies[f] = np.sum(filtered_frame**2)
+        frame_energies.append((energies, np.sum(frame**2)))
 
-        # Select peak-energy frequency in each independent category pool
-        detected_case = choose_strongest_frequency(energies, CASE_FREQS)
-        detected_low = choose_strongest_frequency(energies, LOW_FREQS)
-        detected_mid = choose_strongest_frequency(energies, MID_FREQS)
-        detected_high = choose_strongest_frequency(energies, HIGH_FREQS)
+    # Try both tables and keep the one that explains the signal best.
+    best_text, best_name, best_fit = "", None, -1.0
+    for name, table in TABLES.items():
+        text, fit = decode_frames(frame_energies, table)
+        print(f"  {name}: fit {fit:.2f} -> '{text}'")
+        if fit > best_fit:
+            best_text, best_name, best_fit = text, name, fit
 
-        # Spaces ignore case; letters use 200 Hz for uppercase and 100 Hz for lowercase.
-        decoded_string.append(
-            frequencies_to_character(
-                detected_case,
-                detected_low,
-                detected_mid,
-                detected_high,
-            )
-        )
-
-    return "".join(decoded_string)
+    return best_text, best_name
 
 
 def main():
@@ -228,9 +319,10 @@ def main():
     try:
         audio_data = read_wav_file(wav_path)
         bank = design_resonator_bank(r=0.98)
-        recovered_text = decode_with_filters(audio_data, bank)
+        recovered_text, table_name = decode_with_filters(audio_data, bank)
 
         print("\n--- Part Two: Filter Bank Decoder Result ---")
+        print(f"Table used: {table_name}")
         print(f"Decoded String: '{recovered_text}'")
 
         expected_text = ask_for_expected_text()
