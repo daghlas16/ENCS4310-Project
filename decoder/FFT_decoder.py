@@ -1,433 +1,375 @@
-"""FFT decoder for the clean signals described in the DSP assignment."""
+"""FFT decoder for encoded audio signals, aligned with filter.py structure."""
 
-import string
-import sys
-import wave
+import importlib.util
+import math
 from pathlib import Path
+import string
+import wave
 
 import numpy as np
+from scipy import signal
 
 
+# Dynamic path handling to import frequency_table.py reliably across environments.
 PROJECT_DIR = Path(__file__).resolve().parents[1]
-
-if str(PROJECT_DIR) not in sys.path:
-    sys.path.insert(0, str(PROJECT_DIR))
-
+ENCODER_DIR = PROJECT_DIR / "encoder"
+FREQUENCY_TABLE_PATH = ENCODER_DIR / "frequency_table.py"
 
 try:
-    from encoder.frequency_table import (
-        SAMPLE_RATE,
-        SAMPLES_PER_CHARACTER,
-        get_frequencies,
+    frequency_table_spec = importlib.util.spec_from_file_location(
+        "frequency_table",
+        FREQUENCY_TABLE_PATH,
     )
+    if frequency_table_spec is None or frequency_table_spec.loader is None:
+        raise ImportError(f"Could not load {FREQUENCY_TABLE_PATH}")
 
-except ModuleNotFoundError:
-    # Fallback values if the encoder module cannot be imported.
+    frequency_table = importlib.util.module_from_spec(frequency_table_spec)
+    frequency_table_spec.loader.exec_module(frequency_table)
+
+    SAMPLE_RATE = frequency_table.SAMPLE_RATE
+    SAMPLES_PER_CHARACTER = frequency_table.SAMPLES_PER_CHARACTER
+    get_frequencies = frequency_table.get_frequencies
+
+except (ImportError, ModuleNotFoundError, AttributeError):
+    # Fallback values if the module cannot be imported dynamically.
     SAMPLE_RATE = 8000
     SAMPLES_PER_CHARACTER = 320
 
     LETTER_TABLE = {
-        "A": (400, 800, 1600),
-        "B": (400, 800, 2400),
-        "C": (400, 800, 4000),
-        "D": (400, 1200, 1600),
-        "E": (400, 1200, 2400),
-        "F": (400, 1200, 4000),
-        "G": (400, 2000, 1600),
-        "H": (400, 2000, 2400),
-        "I": (400, 2000, 4000),
-        "J": (600, 800, 1600),
-        "K": (600, 800, 2400),
-        "L": (600, 800, 4000),
-        "M": (600, 1200, 1600),
-        "N": (600, 1200, 2400),
-        "O": (600, 1200, 4000),
-        "P": (600, 2000, 1600),
-        "Q": (600, 2000, 2400),
-        "R": (600, 2000, 4000),
-        "S": (1000, 800, 1600),
-        "T": (1000, 800, 2400),
-        "U": (1000, 800, 4000),
-        "V": (1000, 1200, 1600),
-        "W": (1000, 1200, 2400),
-        "X": (1000, 1200, 4000),
-        "Y": (1000, 2000, 1600),
-        "Z": (1000, 2000, 2400),
+        "A": (400, 800, 1600), "B": (400, 800, 2400), "C": (400, 800, 4000),
+        "D": (400, 1200, 1600), "E": (400, 1200, 2400), "F": (400, 1200, 4000),
+        "G": (400, 2000, 1600), "H": (400, 2000, 2400), "I": (400, 2000, 4000),
+        "J": (600, 800, 1600), "K": (600, 800, 2400), "L": (600, 800, 4000),
+        "M": (600, 1200, 1600), "N": (600, 1200, 2400), "O": (600, 1200, 4000),
+        "P": (600, 2000, 1600), "Q": (600, 2000, 2400), "R": (600, 2000, 4000),
+        "S": (1000, 800, 1600), "T": (1000, 800, 2400), "U": (1000, 800, 4000),
+        "V": (1000, 1200, 1600), "W": (1000, 1200, 2400), "X": (1000, 1200, 4000),
+        "Y": (1000, 2000, 1600), "Z": (1000, 2000, 2400),
     }
 
     def get_frequencies(character):
         """Return the case, low, middle, and high frequencies."""
-
         if character == " ":
             return 100, 1000, 2000, 4000
-
         low, middle, high = LETTER_TABLE[character.upper()]
-
         case = 200 if character.isupper() else 100
-
         return case, low, middle, high
 
 
-# Frequency groups used by the assignment.
-CASE_FREQS = (100, 200)
-LOW_FREQS = (400, 600, 1000)
-MIDDLE_FREQS = (800, 1200, 2000)
-HIGH_FREQS = (1600, 2400, 4000)
+WAV_TARGET = PROJECT_DIR / "encoded.wav"
 
 
-# Build the decoder map.
-# The case frequency is handled separately.
-DECODER_MAP = {}
-
-for letter in string.ascii_uppercase + " ":
-    case, low, middle, high = get_frequencies(letter)
-
-    DECODER_MAP[(low, middle, high)] = letter
+def resolve_wav_path(filename="encoded.wav"):
+    """Return an absolute WAV path, using the project folder for relative names."""
+    wav_path = Path(filename)
+    if not wav_path.is_absolute():
+        wav_path = PROJECT_DIR / wav_path
+    return wav_path
 
 
-def resample_signal(samples, original_rate, target_rate):
-    """
-    Resample an audio signal using linear interpolation.
+def read_wav_file(filename="encoded.wav"):
+    """Read a WAV file, automatically handling rate conversion (resampling) and channel mixdown."""
+    wav_path = resolve_wav_path(filename)
 
-    Parameters:
-        samples: Original audio samples.
-        original_rate: Original sampling rate in Hz.
-        target_rate: Desired sampling rate in Hz.
+    with wave.open(str(wav_path), "rb") as wav_file:
+        file_sample_rate = wav_file.getframerate()
+        channels = wav_file.getnchannels()
+        sample_width = wav_file.getsampwidth()
+        frames = wav_file.readframes(wav_file.getnframes())
 
-    Returns:
-        Resampled audio signal.
-    """
+    # Parse raw bytes based on bit depth
+    if sample_width == 1:
+        samples = (np.frombuffer(frames, dtype=np.uint8).astype(float) - 128) / 128.0
+    elif sample_width == 2:
+        samples = np.frombuffer(frames, dtype="<i2").astype(float) / 32768.0
+    elif sample_width == 4:
+        samples = np.frombuffer(frames, dtype="<i4").astype(float) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported sample width: {sample_width * 8}-bit PCM.")
 
-    if original_rate == target_rate:
-        return samples
+    # Multi-channel to mono conversion
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1)
 
-    if len(samples) == 0:
-        return samples
-
-    # Original sample positions in seconds.
-    original_times = np.arange(len(samples)) / original_rate
-
-    # Duration of the original signal.
-    duration = len(samples) / original_rate
-
-    # Number of samples needed at the target sampling rate.
-    new_length = round(duration * target_rate)
-
-    # New sample positions in seconds.
-    new_times = np.arange(new_length) / target_rate
-
-    # Linear interpolation.
-    resampled = np.interp(
-        new_times,
-        original_times,
-        samples,
-    )
-
-    return resampled
-
-
-def read_wav(filename):
-    """
-    Read a mono, 16-bit WAV file and resample it to 8000 Hz.
-    """
-
-    with wave.open(str(filename), "rb") as wav_file:
-        original_rate = wav_file.getframerate()
-
-        if wav_file.getnchannels() != 1:
-            raise ValueError("The WAV file must be mono.")
-
-        if wav_file.getsampwidth() != 2:
-            raise ValueError("The WAV file must use 16-bit samples.")
-
-        if wav_file.getcomptype() != "NONE":
-            raise ValueError("The WAV file must be uncompressed PCM.")
-
-        frames = wav_file.readframes(
-            wav_file.getnframes()
-        )
-
-    # Convert 16-bit PCM samples to floating-point values.
-    samples = (
-        np.frombuffer(
-            frames,
-            dtype="<i2",
-        ).astype(float)
-        / 32768.0
-    )
-
-    print(f"Original sampling rate: {original_rate} Hz")
-
-    # Resample if the original sampling rate is not 8000 Hz.
-    if original_rate != SAMPLE_RATE:
-        samples = resample_signal(
-            samples,
-            original_rate,
-            SAMPLE_RATE,
-        )
+    # Perform polyphase Interpolation & Decimation if sampling rate differs from target
+    if file_sample_rate != SAMPLE_RATE:
+        gcd = math.gcd(file_sample_rate, SAMPLE_RATE)
+        up_factor = SAMPLE_RATE // gcd       # Interpolation factor
+        down_factor = file_sample_rate // gcd  # Decimation factor
 
         print(
-            f"Resampled from {original_rate} Hz "
-            f"to {SAMPLE_RATE} Hz"
+            f"Resampling audio from {file_sample_rate} Hz to {SAMPLE_RATE} Hz "
+            f"(Interpolation: x{up_factor}, Decimation: /{down_factor})..."
         )
-
-    print(f"Total samples after resampling: {len(samples)}")
+        samples = signal.resample_poly(samples, up_factor, down_factor)
 
     return samples
 
 
-def amplitude_at(spectrum, frequency):
-    """
-    Return the FFT amplitude at an exact assignment frequency.
-    """
+# Table 1.1 from the assignment: a case tone plus one tone from each group.
+CASE_FREQS = [100, 200]
+LOW_FREQS = [400, 600, 1000]
+MID_FREQS = [800, 1200, 2000]
+HIGH_FREQS = [1600, 2400, 4000]
 
-    bin_number = int(
-        frequency * SAMPLES_PER_CHARACTER / SAMPLE_RATE
-    )
+# Build reverse mapping directly out of get_frequencies dynamically.
+DECODER_MAP = {}
+for char in string.ascii_uppercase + " ":
+    f_case, f_low, f_mid, f_high = get_frequencies(char)
+    DECODER_MAP[(f_low, f_mid, f_high)] = char
 
-    return spectrum[bin_number]
+# Legacy table used by doctor test files (three tones and no case tone).
+OLD_LOW_FREQS = [400, 600, 800]
+OLD_MID_FREQS = [1000, 1200, 1500]
+OLD_HIGH_FREQS = [2000, 3000, 4000]
 
+OLD_DECODER_MAP = {}
+symbols = string.ascii_uppercase + " "
+position = 0
+for f_low in OLD_LOW_FREQS:
+    for f_mid in OLD_MID_FREQS:
+        for f_high in OLD_HIGH_FREQS:
+            OLD_DECODER_MAP[(f_low, f_mid, f_high)] = symbols[position]
+            position += 1
 
-def strongest_frequency(spectrum, choices):
-    """
-    Find the strongest frequency from a group of frequencies.
-    """
+TABLES = {
+    "Table 1.1": (LOW_FREQS, MID_FREQS, HIGH_FREQS, DECODER_MAP),
+    "test file table": (OLD_LOW_FREQS, OLD_MID_FREQS, OLD_HIGH_FREQS, OLD_DECODER_MAP),
+}
 
-    strengths = sorted(
-        (
-            (
-                frequency,
-                amplitude_at(spectrum, frequency),
-            )
-            for frequency in choices
-        ),
-        key=lambda item: item[1],
-        reverse=True,
-    )
+CASE_THRESHOLD = 0.3
 
-    winner, largest = strengths[0]
-
-    second_largest = strengths[1][1]
-
-    confidence = largest / (second_largest + 1e-15)
-
-    return winner, largest, confidence
-
-
-def decode_frame(frame):
-    """
-    Decode one 320-sample frame using FFT.
-    """
-
-    # Calculate the one-sided FFT spectrum.
-    spectrum = (
-        np.abs(np.fft.rfft(frame))
-        / len(frame)
-    )
-
-    spectrum[1:-1] *= 2
-
-    # Detect the case frequency.
-    case, case_strength, case_confidence = (
-        strongest_frequency(
-            spectrum,
-            CASE_FREQS,
-        )
-    )
-
-    # Detect the low frequency.
-    low, low_strength, low_confidence = (
-        strongest_frequency(
-            spectrum,
-            LOW_FREQS,
-        )
-    )
-
-    # Detect the middle frequency.
-    middle, middle_strength, middle_confidence = (
-        strongest_frequency(
-            spectrum,
-            MIDDLE_FREQS,
-        )
-    )
-
-    # Detect the high frequency.
-    high, high_strength, high_confidence = (
-        strongest_frequency(
-            spectrum,
-            HIGH_FREQS,
-        )
-    )
-
-    # Look up the detected three-frequency combination.
-    letter = DECODER_MAP.get(
-        (low, middle, high),
-        "?",
-    )
-
-    # Apply uppercase or lowercase based on the case tone.
-    if letter == " ":
-        decoded_character = " "
-
-    elif letter == "?":
-        decoded_character = "?"
-
-    else:
-        if case == 200:
-            decoded_character = letter
-        else:
-            decoded_character = letter.lower()
-
-    # Estimate the noise floor.
-    noise_floor = float(
-        np.median(spectrum)
-    )
-
-    # Calculate the weakest confidence among the tones.
-    smallest_confidence = min(
-        case_confidence,
-        low_confidence,
-        middle_confidence,
-        high_confidence,
-    )
-
-    # Calculate the weakest tone-to-noise ratio.
-    smallest_tone_to_noise = min(
-        case_strength,
-        low_strength,
-        middle_strength,
-        high_strength,
-    ) / (noise_floor + 1e-15)
-
-    information = (
-        f"confidence={smallest_confidence:.2f}, "
-        f"tone/noise={smallest_tone_to_noise:.2f}"
-    )
-
-    return decoded_character, information
+# All unique target frequencies to evaluate in the FFT spectrum.
+ALL_FREQS = sorted(set(
+    CASE_FREQS + LOW_FREQS + MID_FREQS + HIGH_FREQS
+    + OLD_LOW_FREQS + OLD_MID_FREQS + OLD_HIGH_FREQS
+))
 
 
-def decode_wav(filename, show_details=False):
-    """
-    Decode the entire WAV file.
-    """
-
-    samples = read_wav(filename)
-
-    if len(samples) == 0:
-        raise ValueError("The WAV file is empty.")
-
-    # Ensure the number of samples is a multiple of 320.
-    remainder = len(samples) % SAMPLES_PER_CHARACTER
-
-    if remainder != 0:
-        print(
-            f"Removing {remainder} samples "
-            "to align with character frames."
-        )
-
-        samples = samples[:-remainder]
-
-    decoded = ""
-
-    # Process one character frame at a time.
-    for number, start in enumerate(
-        range(
-            0,
-            len(samples),
-            SAMPLES_PER_CHARACTER,
-        ),
-        start=1,
-    ):
-        frame = samples[
-            start:start + SAMPLES_PER_CHARACTER
-        ]
-
-        character, information = decode_frame(frame)
-
-        decoded += character
-
-        if show_details:
-            label = (
-                "SPACE"
-                if character == " "
-                else repr(character)
-            )
-
-            print(
-                f"Frame {number}: "
-                f"{label}, {information}"
-            )
-
-    return decoded
+def choose_strongest_frequency(energies, frequency_group):
+    """Pick the frequency with the largest measured output in one group."""
+    return frequency_group[np.argmax([energies.get(f, 0.0) for f in frequency_group])]
 
 
-def calculate_accuracy(original_text, decoded_text):
-    """
-    Calculate the percentage of correctly decoded
-    character positions.
-    """
+def find_case_tone(energies, letter_tones):
+    """Return 100 or 200 if a case tone is present, or None if there is none."""
+    case_freq = choose_strongest_frequency(energies, CASE_FREQS)
 
-    if original_text == "":
-        raise ValueError(
-            "The original text cannot be empty."
-        )
+    letter_powers = sorted(energies[f] for f in letter_tones)
+    middle_letter_tone = letter_powers[1]
+
+    if energies[case_freq] < CASE_THRESHOLD * middle_letter_tone:
+        return None
+    return case_freq
+
+
+def apply_case(base_char, case_freq):
+    """200 Hz means a capital letter; 100 Hz or no case tone means small."""
+    if base_char is None:
+        return "?"
+    if base_char == " ":
+        return " "          # the case of a space does not matter
+    if case_freq == 200:
+        return base_char.upper()
+    return base_char.lower()
+
+
+def calculate_accuracy(decoded_text, expected_text):
+    """Return character accuracy compared with a known original string."""
+    if expected_text == "":
+        raise ValueError("Expected text cannot be empty when calculating accuracy.")
 
     correct = 0
-
-    for index in range(len(original_text)):
-        if (
-            index < len(decoded_text)
-            and original_text[index]
-            == decoded_text[index]
-        ):
+    for index, expected_char in enumerate(expected_text):
+        if index < len(decoded_text) and decoded_text[index] == expected_char:
             correct += 1
 
-    accuracy = (
-        correct / len(original_text)
-    ) * 100
+    return correct / len(expected_text)
 
-    return correct, accuracy
+
+def ask_for_wav_path():
+    """Ask for the WAV file path, defaulting to encoded.wav in the project folder."""
+    try:
+        user_input = input("Enter WAV file path: ").strip()
+    except EOFError:
+        user_input = ""
+
+    if user_input == "":
+        return WAV_TARGET
+    return resolve_wav_path(user_input)
+
+
+def ask_for_expected_text():
+    """Ask for optional original text so accuracy can be reported during testing."""
+    try:
+        return input("Enter original text for accuracy test, or press Enter to skip: ")
+    except EOFError:
+        return ""
+
+
+# =====================================================================
+# SILENCE HANDLING
+# =====================================================================
+def find_sound_runs(samples, min_gap_windows=3):
+    """Return (start, end) of every stretch of sound, with an adaptive noise threshold."""
+    window = 40   # 5 ms at 8000 Hz
+
+    count = len(samples) // window
+    if count == 0:
+        return []
+    rms = np.zeros(count)
+    for i in range(count):
+        piece = samples[i * window:(i + 1) * window]
+        rms[i] = np.sqrt(np.mean(piece ** 2))
+
+    quiet = np.percentile(rms, 10)
+    loud = np.percentile(rms, 99)
+    if loud == 0:
+        return []
+
+    # No real gaps (clean signals): whole audio is active sound
+    if quiet > 0.25 * loud:
+        return [(0, len(samples))]
+
+    threshold = max(np.sqrt(quiet * loud), 0.1 * loud)
+    is_loud = rms > threshold
+
+    runs = []
+    start = None
+    quiet_count = 0
+    for i in range(count):
+        if is_loud[i]:
+            if start is None:
+                start = i
+            quiet_count = 0
+            end = i + 1
+        elif start is not None:
+            quiet_count += 1
+            if quiet_count >= min_gap_windows:
+                runs.append((start * window, end * window))
+                start = None
+    if start is not None:
+        runs.append((start * window, end * window))
+    return runs
+
+
+def split_into_frames(audio_samples):
+    """Cut every stretch of sound into 320-sample frames, skipping silence."""
+    frames = []
+    for start, end in find_sound_runs(audio_samples):
+        count = round((end - start) / SAMPLES_PER_CHARACTER)
+        count = min(count, len(audio_samples) // SAMPLES_PER_CHARACTER)
+        if count == 0:
+            continue
+
+        extra = (end - start) - count * SAMPLES_PER_CHARACTER
+        start = start + extra // 2
+        start = max(0, min(start, len(audio_samples) - count * SAMPLES_PER_CHARACTER))
+
+        for k in range(count):
+            first = start + k * SAMPLES_PER_CHARACTER
+            frames.append(audio_samples[first:first + SAMPLES_PER_CHARACTER])
+    return frames
+
+
+# =====================================================================
+# REUSABLE FFT DECODER LOGIC
+# =====================================================================
+def extract_fft_energies(frame):
+    """Compute exact FFT spectral energy at all candidate frequencies for a frame."""
+    spectrum = np.abs(np.fft.rfft(frame)) / len(frame)
+    if len(spectrum) > 2:
+        spectrum[1:-1] *= 2.0
+
+    power_spectrum = spectrum ** 2
+
+    energies = {}
+    for f in ALL_FREQS:
+        bin_idx = int(round(f * SAMPLES_PER_CHARACTER / SAMPLE_RATE))
+        bin_idx = min(bin_idx, len(power_spectrum) - 1)
+        energies[f] = power_spectrum[bin_idx]
+
+    return energies
+
+
+def decode_frames_fft(frame_energies, table):
+    """Decode every frame with one table; also return how well the table fits."""
+    low_freqs, mid_freqs, high_freqs, decoder_map = table
+    decoded_string = []
+    total_fit = 0.0
+
+    for energies, frame_energy in frame_energies:
+        detected_low = choose_strongest_frequency(energies, low_freqs)
+        detected_mid = choose_strongest_frequency(energies, mid_freqs)
+        detected_high = choose_strongest_frequency(energies, high_freqs)
+        detected = [detected_low, detected_mid, detected_high]
+        base_char = decoder_map.get((detected_low, detected_mid, detected_high))
+
+        case_freq = find_case_tone(energies, detected)
+        if case_freq is not None:
+            detected.append(case_freq)
+        decoded_string.append(apply_case(base_char, case_freq))
+
+        # Fit = share of frame energy explained by detected tones
+        total_fit += sum(energies[f] for f in detected) / (frame_energy + 1e-15)
+
+    return "".join(decoded_string), total_fit / len(frame_energies)
+
+
+def decode_with_fft(audio_samples):
+    """Skip silence, compute FFT energy on every 40 ms frame, and decode with the best table."""
+    frames = split_into_frames(audio_samples)
+    if len(frames) == 0:
+        return "", None
+
+    # Calculate FFT energies for each frame
+    frame_energies = []
+    for frame in frames:
+        energies = extract_fft_energies(frame)
+        frame_energies.append((energies, np.sum(frame**2)))
+
+    # Evaluate fit across candidate frequency tables to auto-detect table type
+    best_text, best_name, best_fit = "", None, -1.0
+    for name, table in TABLES.items():
+        text, fit = decode_frames_fft(frame_energies, table)
+        print(f"  {name}: fit {fit:.2f} -> '{text}'")
+        if fit > best_fit:
+            best_text, best_name, best_fit = text, name, fit
+
+    return best_text, best_name
 
 
 def main():
-    """
-    Ask the user for a WAV filename and decode it.
-    """
+    """Run the FFT decoder from the command line."""
+    wav_path = ask_for_wav_path()
+    print(f"Targeting audio file at: {wav_path.resolve()}")
 
-    filename = input(
-        "Enter the WAV filename: "
-    ).strip()
-
-    if not filename:
-        print(
-            "Error: Enter a WAV filename."
-        )
-
-        return
+    if not wav_path.exists():
+        print(f"\nError: Could not locate '{wav_path.name}' inside: {wav_path.parent.resolve()}")
+        print("Please verify your encoder script successfully ran and generated the file.")
+        return 1
 
     try:
-        decoded = decode_wav(
-            filename,
-            show_details=True,
-        )
+        audio_data = read_wav_file(wav_path)
+        recovered_text, table_name = decode_with_fft(audio_data)
 
-        print()
-        print(
-            "Decoded string:",
-            repr(decoded),
-        )
+        print("\n--- Part One: FFT Decoder Result ---")
+        print(f"Table used: {table_name}")
+        print(f"Decoded String: '{recovered_text}'")
 
-    except (
-        OSError,
-        ValueError,
-        wave.Error,
-    ) as error:
-        print(
-            "Error:",
-            error,
-        )
+        expected_text = ask_for_expected_text()
+        if expected_text != "":
+            accuracy = calculate_accuracy(recovered_text, expected_text)
+            print(f"FFT Accuracy: {accuracy:.2%}")
+    except (OSError, ValueError, wave.Error) as error:
+        print(f"Error: {error}")
+        return 1
+
+    return 0
 
 
+# =====================================================================
+# EXECUTION ENTRY POINT
+# =====================================================================
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
